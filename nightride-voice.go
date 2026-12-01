@@ -31,6 +31,7 @@ const (
 	stateListening   = 1
 	stateBusy        = 3
 	stateCancelled   = 6
+	announceTrack    = "announce-track"
 )
 
 var stationAliases = map[string]string{
@@ -53,9 +54,16 @@ func normalize(text string) string {
 	return strings.TrimPrefix(strings.Join(words, " "), "алиса ")
 }
 
-// A nonempty result is a station ID or "stop". The transcript never reaches a shell.
+// The transcript is matched against fixed commands before taking any action.
 func voiceAction(phrase string, active bool) string {
 	switch phrase {
+	case "что играет", "что сейчас играет", "что за трек", "какой трек", "какой трек играет",
+		"какой сейчас трек", "какой трек сейчас играет", "как называется трек", "что за песня",
+		"назови трек", "назови текущий трек":
+		if active {
+			return announceTrack
+		}
+		return ""
 	case "стоп", "остановись", "стоп радио", "выключи радио", "останови радио",
 		"выключи найтрайд", "выключи радио найтрайд":
 		if active {
@@ -173,11 +181,15 @@ func readFrame(r io.Reader) ([]byte, error) {
 func cancelDialog(c net.Conn) error {
 	// Field 252 carries AliceCapability and its CancelDialog request; 253 is the message type.
 	const cancel = "\xe2\x0f\x15\x3a\x0fAliceCapability\x42\x02\x08\x03\xe8\x0f\xd2\x01"
-	frame := binary.LittleEndian.AppendUint32(nil, uint32(len(cancel)))
+	return sendAliceMessage(c, []byte(cancel))
+}
+
+func sendAliceMessage(c net.Conn, payload []byte) error {
+	frame := binary.LittleEndian.AppendUint32(nil, uint32(len(payload)))
 	if err := c.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
 		return err
 	}
-	_, err := io.Copy(c, bytes.NewReader(append(frame, cancel...)))
+	_, err := io.Copy(c, bytes.NewReader(append(frame, payload...)))
 	return err
 }
 
@@ -186,6 +198,7 @@ type playback interface {
 	start(string) error
 	stop() error
 	setAliceIdle(bool)
+	announce(context.Context, func(string) error) error
 }
 
 type radioPlayer struct {
@@ -197,6 +210,8 @@ type radioPlayer struct {
 	clock      *trackClock
 	clockLease *clockLease
 	aliceIdle  atomic.Bool
+	metadata   string
+	timeline   *trackTimeline
 }
 
 func (p *radioPlayer) setAliceIdle(idle bool) { p.aliceIdle.Store(idle) }
@@ -231,6 +246,10 @@ func (p *radioPlayer) stop() error {
 }
 
 func (p *radioPlayer) start(station string) error {
+	return p.play(station, &trackTimeline{})
+}
+
+func (p *radioPlayer) play(station string, timeline *trackTimeline) error {
 	if p.active() && p.station == station {
 		return nil
 	}
@@ -278,27 +297,37 @@ func (p *radioPlayer) start(station string) error {
 		}()
 	}
 	var clockDone chan struct{}
-	var stopClock context.CancelFunc
+	ctx, stopObservers := context.WithCancel(context.Background())
+	var metadataDone chan struct{}
+	if p.metadata != "" {
+		metadataDone = make(chan struct{})
+		go func() {
+			defer close(metadataDone)
+			timeline.follow(ctx, p.metadata, station)
+		}()
+	}
 	if p.clock != nil {
-		var ctx context.Context
-		ctx, stopClock = context.WithCancel(context.Background())
 		clockDone = make(chan struct{})
 		go func() {
 			defer close(clockDone)
-			p.clock.run(ctx, station, cmd.Process.Pid, p.aliceIdle.Load)
+			p.clock.run(ctx, timeline, cmd.Process.Pid, p.aliceIdle.Load)
 		}()
 	}
 	done := make(chan struct{})
 	p.command, p.done, p.station = cmd, done, station
+	p.timeline = timeline
 	clockOwned = false
 	go func() {
 		defer close(done)
 		if err := cmd.Wait(); err != nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() != 143 {
 			log.Printf("player %s: %v", station, err)
 		}
-		if stopClock != nil {
-			stopClock()
+		stopObservers()
+		if clockDone != nil {
 			<-clockDone
+		}
+		if metadataDone != nil {
+			<-metadataDone
 		}
 		if pcm != nil {
 			pcm.Close()
@@ -307,6 +336,30 @@ func (p *radioPlayer) start(station string) error {
 		p.releaseClock()
 	}()
 	return nil
+}
+
+func (p *radioPlayer) announce(ctx context.Context, speak func(string) error) error {
+	if !p.active() {
+		return nil
+	}
+	station := p.station
+	timeline := p.timeline
+	text := trackAnnouncement(timeline.audible(time.Now()))
+	if p.clockLease != nil {
+		// Hold the clock setting while giving the speaker back to Quasar.
+		if err := p.clockLease.acquire(); err != nil {
+			log.Printf("hide native clock: %v", err)
+		}
+		defer p.releaseClock()
+	}
+	if err := p.stop(); err != nil {
+		return err
+	}
+	speechErr := speak(text)
+	if ctx.Err() != nil {
+		return speechErr
+	}
+	return errors.Join(speechErr, p.play(station, timeline))
 }
 
 func (p *radioPlayer) releaseClock() {
@@ -359,7 +412,13 @@ func handleVoice(ctx context.Context, c net.Conn, player playback, recent *recen
 		player.setAliceIdle(event.state == stateIdle)
 		if (event.state == stateIdle || event.state == stateCancelled) && pending != "" {
 			c.SetReadDeadline(time.Time{})
-			if err := player.start(pending); err != nil {
+			if pending == announceTrack {
+				if err := player.announce(ctx, func(text string) error { return speakOnStation(ctx, c, text) }); err != nil {
+					log.Printf("announce track: %v", err)
+				} else {
+					log.Print("announced track")
+				}
+			} else if err := player.start(pending); err != nil {
 				log.Printf("start %s: %v", pending, err)
 			} else {
 				log.Printf("requested %s", pending)
@@ -371,7 +430,7 @@ func handleVoice(ctx context.Context, c net.Conn, player playback, recent *recen
 			continue
 		}
 		action := voiceAction(normalize(event.text), player.active() || pending != "")
-		if action == "" || recent.duplicate(event.requestID, action) {
+		if action == "" || (action == announceTrack && !player.active()) || recent.duplicate(event.requestID, action) {
 			continue
 		}
 		if err := cancelDialog(c); err != nil {
@@ -455,7 +514,7 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	player := &radioPlayer{script: *script}
+	player := &radioPlayer{script: *script, metadata: metadataURL}
 	if os.Getenv("NIGHTRIDE_TRACK_CLOCK") != "0" {
 		player.clock = openTrackClock("/sys/class/leds")
 	}

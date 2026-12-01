@@ -103,7 +103,7 @@ func TestTrackClockCorrectsStockRedrawAndPreservesNewBrightness(t *testing.T) {
 	}
 }
 
-func TestReadTrackStartsUsesOnlyActiveStation(t *testing.T) {
+func TestReadTracksUsesOnlyActiveStation(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Accept") != "text/event-stream" {
 			t.Error("missing event-stream request header")
@@ -112,15 +112,18 @@ func TestReadTrackStartsUsesOnlyActiveStation(t *testing.T) {
 		fmt.Fprint(w, "data: keepalive\n\n"+
 			"data: [{\"station\":\"chillsynth\",\"at\":55},{\"station\":\"darksynth\",\"at\":100}]\n\n"+
 			"data: [{\"station\":\"darksynth\",\"at\":0}]\n\n"+
-			"data: [{\"station\":\"darksynth\",\"at\":220}]\n\n")
+			"data: [{\"station\":\"darksynth\",\"at\":220,\"title\":\"Signal\",\"artist\":\"Example\"}]\n\n")
 	}))
 	defer server.Close()
-	var starts []int64
-	err := readTrackStarts(context.Background(), server.Client(), server.URL, "darksynth", func(at int64) {
-		starts = append(starts, at)
+	var tracks []radioTrack
+	err := readTracks(context.Background(), server.Client(), server.URL, "darksynth", func(track radioTrack) {
+		tracks = append(tracks, track)
 	})
-	if err != nil || !slices.Equal(starts, []int64{100, 220}) {
-		t.Fatalf("got starts %v, error %v", starts, err)
+	if err != nil || !slices.Equal(tracks, []radioTrack{
+		{Station: "darksynth", At: 100},
+		{Station: "darksynth", At: 220, Title: "Signal", Artist: "Example"},
+	}) {
+		t.Fatalf("got tracks %v, error %v", tracks, err)
 	}
 }
 
@@ -136,18 +139,26 @@ func TestTrackTimelineResetsAtDelayedAudioTransition(t *testing.T) {
 	}
 
 	expect(first, 0, false)
-	timeline.update(first.UnixMilli(), first)
+	firstTrack := radioTrack{At: first.UnixMilli(), Title: "First"}
+	secondTrack := radioTrack{At: second.UnixMilli(), Title: "Second"}
+	timeline.update(firstTrack, first)
 	expect(first.Add(10*time.Second), 0, true)
 	expect(first.Add(24*time.Second), 9, true)
 
-	timeline.update(second.UnixMilli(), second)
+	timeline.update(secondTrack, second)
 	expect(second, 165, true)
 	expect(second.Add(15*time.Second-time.Millisecond), 179, true)
+	if got := timeline.audible(second.Add(15*time.Second - time.Millisecond)); got != firstTrack {
+		t.Fatalf("before transition got %v, want %v", got, firstTrack)
+	}
 	expect(second.Add(15*time.Second), 0, true)
-	timeline.update(first.UnixMilli(), second.Add(15*time.Second))
+	if got := timeline.audible(second.Add(15 * time.Second)); got != secondTrack {
+		t.Fatalf("after transition got %v, want %v", got, secondTrack)
+	}
+	timeline.update(firstTrack, second.Add(15*time.Second))
 	expect(second.Add(16*time.Second), 1, true)
 
-	timeline.update(0, second.Add(17*time.Second))
+	timeline.update(radioTrack{}, second.Add(17*time.Second))
 	expect(second.Add(17*time.Second), 0, false)
 }
 

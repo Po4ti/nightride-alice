@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,10 +12,8 @@ import (
 	"time"
 )
 
-const metadataURL = "https://nightride.fm/meta"
 const pcmStatus = "/proc/asound/card0/pcm0p/sub0/status"
 const displaySettings = "/data/quasar/data/clock_display_settings.dat"
-const trackAudioDelay = 15 * time.Second
 
 var digitSegments = [10]byte{0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f}
 
@@ -77,7 +73,6 @@ type trackClock struct {
 	last         clockFrame
 	savedAt      time.Time
 	owns         bool
-	client       *http.Client
 	timerOnBlank bool
 	settingsPath string
 }
@@ -98,9 +93,6 @@ func openTrackClock(root string) *trackClock {
 			return nil
 		}
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = 7 * time.Second
-	clock.client = &http.Client{Transport: transport}
 	return clock
 }
 
@@ -284,47 +276,6 @@ func radioPCMPlaying(playerPID int) bool {
 	return false
 }
 
-func readTrackStarts(ctx context.Context, client *http.Client, url, station string, publish func(int64)) error {
-	stream, cancel := context.WithCancel(ctx)
-	defer cancel()
-	timeout := time.AfterFunc(45*time.Second, cancel)
-	defer timeout.Stop()
-	request, err := http.NewRequestWithContext(stream, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("Accept", "text/event-stream")
-	response, err := client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("metadata HTTP %d", response.StatusCode)
-	}
-	lines := bufio.NewScanner(response.Body)
-	for lines.Scan() {
-		timeout.Reset(45 * time.Second)
-		payload, ok := strings.CutPrefix(lines.Text(), "data:")
-		if !ok {
-			continue
-		}
-		var events []struct {
-			Station string `json:"station"`
-			At      int64  `json:"at"`
-		}
-		if json.Unmarshal([]byte(payload), &events) != nil {
-			continue
-		}
-		for _, event := range events {
-			if event.Station == station && event.At > 0 {
-				publish(event.At)
-			}
-		}
-	}
-	return lines.Err()
-}
-
 func trackClockRefresh(now time.Time, owns bool) time.Duration {
 	if !owns {
 		return 250 * time.Millisecond
@@ -341,69 +292,11 @@ func stockMinuteRedraw(now time.Time) bool {
 	return now.Second() >= 59 || now.Second() < 2
 }
 
-type trackTimeline struct {
-	current int64
-	pending int64
-}
-
-func (t *trackTimeline) advance(now time.Time) {
-	if t.pending != 0 && now.UnixMilli() >= t.pending {
-		t.current, t.pending = t.pending, 0
-	}
-}
-
-func (t *trackTimeline) update(at int64, now time.Time) {
-	if at == 0 {
-		*t = trackTimeline{}
-		return
-	}
-	t.advance(now)
-	// Keep counting the audible track until the newer track reaches the speaker.
-	start := at + trackAudioDelay.Milliseconds()
-	if start > max(t.current, t.pending) {
-		t.pending = start
-	}
-}
-
-func (t *trackTimeline) elapsed(now time.Time) (int, bool) {
-	t.advance(now)
-	if t.current == 0 {
-		return 0, t.pending != 0
-	}
-	return int(min(int64(5999), max(int64(0), (now.UnixMilli()-t.current)/1000))), true
-}
-
-func (c *trackClock) run(ctx context.Context, station string, playerPID int, aliceIdle func() bool) {
-	updates := make(chan int64, 1)
-	metadataDone := make(chan struct{})
-	go func() {
-		defer close(metadataDone)
-		publish := func(at int64) {
-			select {
-			case <-updates:
-			default:
-			}
-			updates <- at
-		}
-		logged := false
-		for ctx.Err() == nil {
-			err := readTrackStarts(ctx, c.client, metadataURL, station, publish)
-			if err != nil && !logged && ctx.Err() == nil {
-				log.Printf("track time metadata: %v", err)
-				logged = true
-			}
-			publish(0)
-			select {
-			case <-ctx.Done():
-			case <-time.After(2 * time.Second):
-			}
-		}
-	}()
+func (c *trackClock) run(ctx context.Context, timeline *trackTimeline, playerPID int, aliceIdle func() bool) {
 	defer func() {
 		if err := c.release(time.Now()); err != nil {
 			log.Printf("restore clock: %v", err)
 		}
-		<-metadataDone
 	}()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -414,7 +307,6 @@ func (c *trackClock) run(ctx context.Context, station string, playerPID int, ali
 	if stopWatching != nil {
 		defer stopWatching()
 	}
-	var timeline trackTimeline
 	var loggedErr bool
 	logError := func(err error) {
 		if err != nil && !loggedErr {
@@ -438,8 +330,6 @@ func (c *trackClock) run(ctx context.Context, station string, playerPID int, ali
 		select {
 		case <-ctx.Done():
 			return
-		case next := <-updates:
-			timeline.update(next, time.Now())
 		case changed, ok := <-writes:
 			if !ok {
 				writes = nil
@@ -447,7 +337,7 @@ func (c *trackClock) run(ctx context.Context, station string, playerPID int, ali
 			}
 			if c.owns && !c.timerOnBlank {
 				now := time.Now()
-				if (timeline.current != 0 || timeline.pending != 0) && aliceIdle() && stockMinuteRedraw(now) {
+				if _, known := timeline.elapsed(now); known && aliceIdle() && stockMinuteRedraw(now) {
 					// Native minute redraws touch one segment at a time.
 					// Repaint those segments first, with a regular refresh still pending.
 					logError(c.repaintChanged(changed))

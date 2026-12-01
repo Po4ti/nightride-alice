@@ -49,7 +49,9 @@ ssh -o BatchMode=yes -p $target.SshPort "root@$($target.StationHost)" 'id -u'
 | Horrorsynth | «Алиса, включи хоррор синт» |
 | EBSM | «Алиса, включи бади синт |
 
-Чтобы переключить станцию, назовите новую. Для остановки скажите «Алиса, выключи радио».
+Чтобы переключить станцию, назовите новую. Для остановки скажите "Алиса, выключи радио".
+
+Чтобы узнать текущий трек, спросите "Алиса, что сейчас играет?".
 
 ## Обновление и удаление
 
@@ -109,7 +111,7 @@ ssh -p $target.SshPort "root@$($target.StationHost)" 'tail -n 50 /data/nightride
 - [nightride-voice.go](nightride-voice.go) подключается к локальному интерфейсу Алисы, распознаёт команды из заданного списка и управляет плеером.
 - [nightride-radio.sh](nightride-radio.sh) запускает GStreamer из прошивки и выводит звук через ALSA. Параметр `ssl-strict=false` отключает проверку сертификата для аудиопотока в GStreamer.
 - [nightride-equalizer.go](nightride-equalizer.go) анализирует PCM и управляет тремя RGB-зонами кольца.
-- [nightride-track-clock.go](nightride-track-clock.go) читает метаданные станций. Счётчик учитывает фиксированную задержку потока в 15 секунд и сбрасывается при переходе к следующему треку.
+- [nightride-metadata.go](nightride-metadata.go) читает метаданные станций. Этими данными пользуются счётчик и голосовая озвучка трека.
 - [nightride-native-clock.go](nightride-native-clock.go) запоминает, были ли включены штатные часы, и возвращает эту настройку после радио. Файл восстановления позволяет вернуть её и после сбоя службы.
 - [nightride-service.sh](nightride-service.sh) и [nightride-autostart.sh](nightride-autostart.sh) управляют запуском, остановкой и регистрацией в `init.d`.
 

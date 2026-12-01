@@ -52,6 +52,9 @@ func TestVoiceAction(t *testing.T) {
 		{"алиса, стоп", true, "stop"},
 		{"выключи радио", false, ""},
 		{"выключи радио", true, "stop"},
+		{"Алиса, что сейчас играет?", true, announceTrack},
+		{"Алиса, какой трек играет?", false, ""},
+		{"назови текущий трек", true, announceTrack},
 		{"включи ролик про радио найтрайд", true, ""},
 		{"включи радио найтрайд и свет", false, ""},
 		{"включи свет", true, ""},
@@ -136,6 +139,10 @@ type recordedPlayer struct {
 
 func (p *recordedPlayer) active() bool      { return p.station != "" }
 func (p *recordedPlayer) setAliceIdle(bool) {}
+func (p *recordedPlayer) announce(context.Context, func(string) error) error {
+	p.events <- announceTrack
+	return nil
+}
 func (p *recordedPlayer) start(station string) error {
 	p.station = station
 	p.events <- station
@@ -197,6 +204,27 @@ func TestVoiceDoesNotPlayWithoutConfirmation(t *testing.T) {
 	select {
 	case got := <-player.events:
 		t.Fatalf("played without confirmation: %s", got)
+	default:
+	}
+}
+
+func TestVoiceAnnouncesOnlyAfterDialogCancellation(t *testing.T) {
+	player := &recordedPlayer{station: "darksynth", events: make(chan string, 1)}
+	server := testConnection(t, player)
+	sendEvent(t, server, stateBusy, "что сейчас играет", "announce-1", true, false)
+	expectCancel(t, server)
+	select {
+	case <-player.events:
+		t.Fatal("announced before cancellation")
+	default:
+	}
+	sendEvent(t, server, stateCancelled, "", "", false, false)
+	expectPlayerEvent(t, player.events, announceTrack)
+	sendEvent(t, server, stateBusy, "что сейчас играет", "announce-1", true, false)
+	sendEvent(t, server, stateIdle, "", "", false, false)
+	select {
+	case <-player.events:
+		t.Fatal("duplicate announcement")
 	default:
 	}
 }
