@@ -1,0 +1,5 @@
+/.build/
+/.codex/
+/nightride-voice
+/nightride-voice.exe
+*.test
