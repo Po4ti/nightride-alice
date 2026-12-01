@@ -10,7 +10,7 @@ param(
     [switch] $Apply,
     [switch] $AutostartOnly,
 
-    [string] $Binary = (Join-Path $PSScriptRoot '.build/nightride-voice-linux-arm64')
+    [string] $Binary = (Join-Path (Split-Path -Parent $PSScriptRoot) '.build/nightride-voice-linux-arm64')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,7 +71,8 @@ sh "$dest/nightride-service.sh" start
 nightride_autostart enable
 '@
 
-$autostart = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'nightride-autostart.sh')).Replace("`r", '')
+$deviceScripts = Join-Path $PSScriptRoot 'device'
+$autostart = [IO.File]::ReadAllText((Join-Path $deviceScripts 'nightride-autostart.sh')).Replace("`r", '')
 $fileNames = @('nightride-radio.sh', 'nightride-service.sh')
 $ssh = Get-Command ssh -CommandType Application | Select-Object -First 1
 $info = [Diagnostics.ProcessStartInfo]::new($ssh.Source)
@@ -104,7 +105,7 @@ try {
             $writer.WriteLine($bashInstaller.Replace("`r", ''))
             Write-Payload -Writer $writer -Name 'nightride-voice' -Bytes $binaryBytes
             foreach ($name in $fileNames) {
-                $script = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $name)).Replace("`r", '')
+                $script = [IO.File]::ReadAllText((Join-Path $deviceScripts $name)).Replace("`r", '')
                 Write-Payload -Writer $writer -Name $name -Bytes ([Text.Encoding]::UTF8.GetBytes($script))
             }
             $writer.WriteLine($bashFinish.Replace("`r", ''))

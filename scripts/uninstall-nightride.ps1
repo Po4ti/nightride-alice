@@ -121,7 +121,7 @@ esac
 '@
 
 $mode = if ($PreviousVersionOnly) { 'previous' } elseif ($KeepBackup) { 'backup' } else { 'purge' }
-$autostart = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'nightride-autostart.sh'))
+$autostart = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'device/nightride-autostart.sh'))
 $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(("$autostart`n$shellScript").Replace("`r", '')))
 $remoteCommand = "printf %s $payload | base64 -d | sh -s -- $mode"
 & ssh -o BatchMode=yes -o ConnectTimeout=5 -p $SshPort $device $remoteCommand
